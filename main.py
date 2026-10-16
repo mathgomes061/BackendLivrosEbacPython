@@ -20,6 +20,7 @@ from fastapi import FastAPI, HTTPException, Depends
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 import secrets
+import os
 
 from sqlalchemy import (
     create_engine,
@@ -36,9 +37,15 @@ from sqlalchemy.orm import (
 )
 from sqlalchemy.exc import SQLAlchemyError
 
-DATABASE_URL = "sqlite:///./books.db"
+DATABASE_URL = os.getenv("DATABASE_URL")
 
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+if DATABASE_URL is None:
+    raise ValueError("A variável de ambiente DATABASE_URL não foi definida.")
+
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={"check_same_thread": False}
+)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 app = FastAPI(
@@ -51,8 +58,17 @@ app = FastAPI(
     }
 )
 
-MY_USER = "admin"
-MY_PASSWORD = "admin"
+MY_USER_ENV = os.getenv("MY_USER")
+MY_PASSWORD_ENV = os.getenv("MY_PASSWORD")
+
+if MY_USER_ENV is None:
+    raise ValueError("A variável de ambiente MY_USER não foi definida.")
+
+if MY_PASSWORD_ENV is None:
+    raise ValueError("A variável de ambiente MY_PASSWORD não foi definida.")
+
+MY_USER: str = MY_USER_ENV
+MY_PASSWORD: str = MY_PASSWORD_ENV
 
 security = HTTPBasic()
 
