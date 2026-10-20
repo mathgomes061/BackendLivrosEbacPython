@@ -144,6 +144,11 @@ def auth_user(credentials: HTTPBasicCredentials = Depends(security)):
         )
 
 
+@app.get("/")
+def home():
+    return {"message": "API de livros funcionando!"}
+
+
 @app.get("/books", response_model=BookListResponse)
 def get_books(
     page: int = 1,
