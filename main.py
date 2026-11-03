@@ -1,61 +1,44 @@
-# API de Livros
-
-# GET, POST, PUT, DELETE
-
-# POST - Adicionar novos livros (Create)
-# GET - Buscar os dados dos livros (Read)
-# PUT - Atualizar informações dos livros (Update)
-# DELETE - Deletar informações dos livros (Delete)
-
-# CRUD
-# Create
-# Read
-# Update
-# Delete
-
-# Para acessar um ENDPOINT (local): fastapi dev caminho_do_arquivo
-# Acessar os PATH's desse endpoint
-
-from fastapi import FastAPI, HTTPException, Depends
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from pydantic import BaseModel
+import asyncio
 import secrets
 import os
+from contextlib import asynccontextmanager
 
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Depends
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from pydantic import BaseModel, Field
 from sqlalchemy import (
-    create_engine,
     select,
     func,
     UniqueConstraint
 )
+from sqlalchemy.ext.asyncio import (
+    create_async_engine,
+    AsyncSession,
+    async_sessionmaker
+)
 from sqlalchemy.orm import (
-    sessionmaker,
     DeclarativeBase,
-    Session,
     Mapped,
     mapped_column
 )
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError, IntegrityError
+
+load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 if DATABASE_URL is None:
     raise ValueError("A variável de ambiente DATABASE_URL não foi definida.")
 
-engine = create_engine(
+engine = create_async_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False}
+    echo=False
 )
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-
-app = FastAPI(
-    title="API de livros",
-    description="API para gerenciar catálogo de livros",
-    version="1.0.0",
-    contact={
-        "name": "Matheus Gomes",
-        "email": "mathgomes061@gmail.com"
-    }
+SessionLocal = async_sessionmaker(
+    bind=engine,
+    class_=AsyncSession,
+    expire_on_commit=False
 )
 
 MY_USER_ENV = os.getenv("MY_USER")
@@ -71,6 +54,22 @@ MY_USER: str = MY_USER_ENV
 MY_PASSWORD: str = MY_PASSWORD_ENV
 
 security = HTTPBasic()
+
+
+def auth_user(credentials: HTTPBasicCredentials = Depends(security)):
+    is_username_correct = secrets.compare_digest(
+        credentials.username, MY_USER
+    )
+    is_password_correct = secrets.compare_digest(
+        credentials.password, MY_PASSWORD
+    )
+
+    if not (is_username_correct and is_password_correct):
+        raise HTTPException(
+            status_code=401,
+            detail="Usuário ou senha incorretos",
+            headers={"WWW-Authenticate": "Basic"}
+        )
 
 
 class Base(DeclarativeBase):
@@ -94,9 +93,9 @@ class BookDB(Base):
 
 
 class Book(BaseModel):
-    book_title: str
-    book_author: str
-    book_release: int
+    book_title: str = Field(min_length=1)
+    book_author: str = Field(min_length=1)
+    book_release: int = Field(gt=0)
 
 
 class MessageResponse(BaseModel):
@@ -117,31 +116,31 @@ class BookListResponse(BaseModel):
     books: list[BookResponse]
 
 
-Base.metadata.create_all(bind=engine)
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    yield
+
+    await engine.dispose()
 
 
-def get_session_db():
-    db = SessionLocal()
-    try:
+app = FastAPI(
+    title="API de livros",
+    description="API para gerenciar catálogo de livros",
+    version="1.0.0",
+    lifespan=lifespan,
+    contact={
+        "name": "Matheus Gomes",
+        "email": "mathgomes061@gmail.com"
+    }
+)
+
+
+async def get_session_db():
+    async with SessionLocal() as db:
         yield db
-    finally:
-        db.close()
-
-
-def auth_user(credentials: HTTPBasicCredentials = Depends(security)):
-    is_username_correct = secrets.compare_digest(
-        credentials.username, MY_USER
-    )
-    is_password_correct = secrets.compare_digest(
-        credentials.password, MY_PASSWORD
-    )
-
-    if not (is_username_correct and is_password_correct):
-        raise HTTPException(
-            status_code=401,
-            detail="Usuário ou senha incorretos",
-            headers={"WWW-Authenticate": "Basic"}
-        )
 
 
 @app.get("/")
@@ -149,11 +148,40 @@ def home():
     return {"message": "API de livros funcionando!"}
 
 
+async def external_call_1():
+    await asyncio.sleep(2)
+    return "Resultado chamada externa 1"
+
+
+async def external_call_2():
+    await asyncio.sleep(2)
+    return "Resultado chamada externa 2"
+
+
+async def external_call_3():
+    await asyncio.sleep(2)
+    return "Resultado chamada externa 3"
+
+
+@app.get("/external-calls")
+async def external_calls():
+    result1, result2, result3 = await asyncio.gather(
+        external_call_1(),
+        external_call_2(),
+        external_call_3()
+    )
+
+    return {
+        "mensagem": "Todas as chamadas nas API's foram concluídas com sucesso",
+        "resultado": [result1, result2, result3]
+    }
+
+
 @app.get("/books", response_model=BookListResponse)
-def get_books(
+async def get_books(
     page: int = 1,
     limit: int = 10,
-    db: Session = Depends(get_session_db),
+    db: AsyncSession = Depends(get_session_db),
     credentials: HTTPBasicCredentials = Depends(auth_user)
 ):
     if page < 1 or limit < 1:
@@ -169,13 +197,16 @@ def get_books(
     )
 
     try:
-        books = db.scalars(stmt).all()
+        result = await db.scalars(stmt)
+        books = result.all()
 
-        total_books = db.scalar(
+        total_books = await db.scalar(
             select(func.count()).select_from(BookDB)
         )
 
     except SQLAlchemyError:
+        await db.rollback()
+
         raise HTTPException(
             status_code=500,
             detail="Erro ao consultar banco de dados"
@@ -198,9 +229,9 @@ def get_books(
 
 
 @app.post("/add", response_model=MessageResponse)
-def post_books(
+async def post_books(
     book: Book,
-    db: Session = Depends(get_session_db),
+    db: AsyncSession = Depends(get_session_db),
     credentials: HTTPBasicCredentials = Depends(auth_user)
 ):
     try:
@@ -209,7 +240,8 @@ def post_books(
             BookDB.book_author == book.book_author
         )
 
-        db_book = db.scalars(stmt).first()
+        result = await db.scalars(stmt)
+        db_book = result.first()
 
         if db_book:
             raise HTTPException(
@@ -224,14 +256,22 @@ def post_books(
         )
 
         db.add(new_book)
-        db.commit()
-        db.refresh(new_book)
+        await db.commit()
+        await db.refresh(new_book)
 
     except HTTPException:
         raise
 
+    except IntegrityError:
+        await db.rollback()
+
+        raise HTTPException(
+            status_code=400,
+            detail="Esse livro já existe!"
+        )
+
     except SQLAlchemyError:
-        db.rollback()
+        await db.rollback()
         raise HTTPException(
             status_code=500,
             detail="Erro ao salvar livro no banco de dados."
@@ -241,16 +281,17 @@ def post_books(
 
 
 @app.put("/update/{book_id}", response_model=MessageResponse)
-def put_books(
+async def put_books(
     book_id: int,
     book: Book,
-    db: Session = Depends(get_session_db),
+    db: AsyncSession = Depends(get_session_db),
     credentials: HTTPBasicCredentials = Depends(auth_user)
 ):
     try:
         stmt = select(BookDB).where(BookDB.id == book_id)
 
-        db_book = db.scalars(stmt).first()
+        result = await db.scalars(stmt)
+        db_book = result.first()
 
         if not db_book:
             raise HTTPException(
@@ -264,7 +305,8 @@ def put_books(
             BookDB.id != book_id
         )
 
-        existing_book = db.scalars(stmt_duplicate).first()
+        result_duplicate = await db.scalars(stmt_duplicate)
+        existing_book = result_duplicate.first()
 
         if existing_book:
             raise HTTPException(
@@ -275,14 +317,23 @@ def put_books(
         db_book.book_title = book.book_title
         db_book.book_author = book.book_author
         db_book.book_release = book.book_release
-        db.commit()
-        db.refresh(db_book)
+
+        await db.commit()
+        await db.refresh(db_book)
 
     except HTTPException:
         raise
 
+    except IntegrityError:
+        await db.rollback()
+
+        raise HTTPException(
+            status_code=400,
+            detail="Já existe outro livro com esse título e autor!"
+        )
+
     except SQLAlchemyError:
-        db.rollback()
+        await db.rollback()
         raise HTTPException(
             status_code=500,
             detail="Erro ao atualizar livro no banco de dados."
@@ -294,15 +345,16 @@ def put_books(
 
 
 @app.delete("/delete/{book_id}", response_model=MessageResponse)
-def delete_book(
+async def delete_book(
     book_id: int,
-    db: Session = Depends(get_session_db),
+    db: AsyncSession = Depends(get_session_db),
     credentials: HTTPBasicCredentials = Depends(auth_user)
 ):
     try:
         stmt = select(BookDB).where(BookDB.id == book_id)
 
-        db_book = db.scalars(stmt).first()
+        result = await db.scalars(stmt)
+        db_book = result.first()
 
         if not db_book:
             raise HTTPException(
@@ -310,14 +362,14 @@ def delete_book(
                 detail="Esse livro não foi encontrado"
             )
 
-        db.delete(db_book)
-        db.commit()
+        await db.delete(db_book)
+        await db.commit()
 
     except HTTPException:
         raise
 
     except SQLAlchemyError:
-        db.rollback()
+        await db.rollback()
         raise HTTPException(
             status_code=500,
             detail="Erro ao deletar livro no banco de dados."
