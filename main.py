@@ -1,10 +1,13 @@
 import asyncio
+import json
 import secrets
 import os
 from contextlib import asynccontextmanager
 
+import redis.asyncio as redis
+from redis.exceptions import RedisError
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends, Query
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 from sqlalchemy import (
@@ -39,6 +42,15 @@ SessionLocal = async_sessionmaker(
     bind=engine,
     class_=AsyncSession,
     expire_on_commit=False
+)
+
+redis_client = redis.Redis(
+    host="localhost",
+    port=6379,
+    db=0,
+    decode_responses=True,
+    socket_connect_timeout=3,
+    socket_timeout=3
 )
 
 MY_USER_ENV = os.getenv("MY_USER")
@@ -118,12 +130,22 @@ class BookListResponse(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
 
-    yield
+        try:
+            await redis_client.ping()
+            print("Redis conectado com sucesso!")
 
-    await engine.dispose()
+        except RedisError:
+            print("Redis indisponível. API iniciará sem cache.")
+
+        yield
+
+    finally:
+        await redis_client.aclose()
+        await engine.dispose()
 
 
 app = FastAPI(
@@ -136,6 +158,44 @@ app = FastAPI(
         "email": "mathgomes061@gmail.com"
     }
 )
+
+
+async def save_book_redis(book_id: int, book: Book):
+    await redis_client.setex(
+        f"book:id:{book_id}",
+        30,
+        book.model_dump_json()
+    )
+
+
+async def delete_book_redis(book_id: int):
+    await redis_client.delete(f"book:id:{book_id}")
+
+
+async def invalidate_books_cache():
+    async for key in redis_client.scan_iter(match="books:*"):
+        await redis_client.delete(key)
+
+
+async def safe_save_book_redis(book_id: int, book: Book):
+    try:
+        await save_book_redis(book_id, book)
+    except RedisError:
+        print("Falha ao salvar no Redis.")
+
+
+async def safe_delete_book_redis(book_id: int):
+    try:
+        await delete_book_redis(book_id)
+    except RedisError:
+        print("Falha ao excluir do Redis.")
+
+
+async def safe_invalidate_books_cache():
+    try:
+        await invalidate_books_cache()
+    except RedisError:
+        print("Falha ao invalidar o cache.")
 
 
 async def get_session_db():
@@ -177,24 +237,63 @@ async def external_calls():
     }
 
 
+@app.get("/debug/redis")
+async def check_books_redis(
+    credentials: HTTPBasicCredentials = Depends(auth_user)
+):
+    books = []
+
+    async for key in redis_client.scan_iter(match="book:id:*"):
+        value = await redis_client.get(key)
+        ttl = await redis_client.ttl(key)
+
+        if value:
+            books.append({
+                "key": key,
+                "type": "individual",
+                "value": json.loads(value),
+                "ttl": ttl
+            })
+
+    async for key in redis_client.scan_iter(match="books:page:*"):
+        value = await redis_client.get(key)
+        ttl = await redis_client.ttl(key)
+
+        if value:
+            books.append({
+                "key": key,
+                "type": "list",
+                "value": json.loads(value),
+                "ttl": ttl
+            })
+
+    return books
+
+
 @app.get("/books", response_model=BookListResponse)
 async def get_books(
-    page: int = 1,
-    limit: int = 10,
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=10, ge=1, le=100),
     db: AsyncSession = Depends(get_session_db),
     credentials: HTTPBasicCredentials = Depends(auth_user)
 ):
-    if page < 1 or limit < 1:
-        raise HTTPException(
-            status_code=400,
-            detail="Page ou limit estão com valores inválidos"
-        )
 
     stmt = (
         select(BookDB)
         .offset((page - 1) * limit)
         .limit(limit)
     )
+
+    cache_key = f"books:page:*={page}&limit={limit}"
+
+    try:
+        cached = await redis_client.get(cache_key)
+
+        if cached:
+            return json.loads(cached)
+
+    except (RedisError, json.JSONDecodeError):
+        print("Cache indisponível ou inválido. Consultando banco de dados.")
 
     try:
         result = await db.scalars(stmt)
@@ -212,7 +311,7 @@ async def get_books(
             detail="Erro ao consultar banco de dados"
         )
 
-    return {
+    response = {
         "page": page,
         "limit": limit,
         "total": total_books,
@@ -226,6 +325,18 @@ async def get_books(
             for book in books
         ]
     }
+
+    try:
+        await redis_client.setex(
+            cache_key,
+            30,
+            json.dumps(response)
+        )
+
+    except RedisError:
+        print("Não foi possível armazenar a listagem no Redis.")
+
+    return response
 
 
 @app.post("/add", response_model=MessageResponse)
@@ -276,6 +387,9 @@ async def post_books(
             status_code=500,
             detail="Erro ao salvar livro no banco de dados."
         )
+
+    await safe_save_book_redis(new_book.id, book)
+    await safe_invalidate_books_cache()
 
     return {"message": "O livro foi criado com sucesso!"}
 
@@ -339,6 +453,9 @@ async def put_books(
             detail="Erro ao atualizar livro no banco de dados."
         )
 
+    await safe_save_book_redis(db_book.id, book)
+    await safe_invalidate_books_cache()
+
     return {
         "message": "As informações do livro foram atualizadas com sucesso!"
     }
@@ -374,5 +491,8 @@ async def delete_book(
             status_code=500,
             detail="Erro ao deletar livro no banco de dados."
         )
+
+    await safe_delete_book_redis(book_id)
+    await safe_invalidate_books_cache()
 
     return {"message": "Seu livro foi deletado com sucesso!"}
