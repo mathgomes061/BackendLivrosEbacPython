@@ -17,3 +17,27 @@ services:
       - --port
       - "8000"
     restart: on-failure
+
+    redis:
+      image: redis:7-alpine
+      container_name: books-redis
+      ports:
+        - "6379:6379"
+    
+    celery:
+      build: .
+      container_name: books-celery
+      command:
+        - poetry
+        - run
+        - celery
+        - -A
+        - celery_app:celery_app
+        - worker
+        - -Q
+        - books
+        - --loglevel=info
+      volumes:
+        - .:/app
+      depends_on:
+        - redis

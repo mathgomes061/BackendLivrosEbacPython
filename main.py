@@ -1,31 +1,50 @@
 import asyncio
 import json
-import secrets
 import os
+import secrets
 from contextlib import asynccontextmanager
 
 import redis.asyncio as redis
-from redis.exceptions import RedisError
+from celery.result import AsyncResult
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Depends, Query
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from pydantic import BaseModel, Field
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+)
+from fastapi.security import (
+    HTTPBasic,
+    HTTPBasicCredentials,
+)
+from pydantic import (
+    BaseModel,
+    Field,
+)
+from redis.exceptions import RedisError
 from sqlalchemy import (
-    select,
+    UniqueConstraint,
     func,
-    UniqueConstraint
+    select,
+)
+from sqlalchemy.exc import (
+    IntegrityError,
+    SQLAlchemyError,
 )
 from sqlalchemy.ext.asyncio import (
-    create_async_engine,
     AsyncSession,
-    async_sessionmaker
+    async_sessionmaker,
+    create_async_engine,
 )
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
-    mapped_column
+    mapped_column,
 )
-from sqlalchemy.exc import SQLAlchemyError, IntegrityError
+
+from celery_app import celery_app
+from tasks import factorial_task, sum_task
 
 load_dotenv()
 
@@ -45,7 +64,7 @@ SessionLocal = async_sessionmaker(
 )
 
 redis_client = redis.Redis(
-    host="localhost",
+    host="redis",
     port=6379,
     db=0,
     decode_responses=True,
@@ -234,6 +253,24 @@ async def external_calls():
     return {
         "mensagem": "Todas as chamadas nas API's foram concluídas com sucesso",
         "resultado": [result1, result2, result3]
+    }
+
+
+@app.post("/calculate/sum")
+def calculate_sum(a: int, b: int):
+    task = sum_task.delay(a, b)
+    return {
+        "task_id": task.id,
+        "message": "Tarefa de soma enviada para execução!"
+    }
+
+
+@app.post("/calculate/factorial")
+def calculate_factorial(n: int):
+    task = factorial_task.delay(n)
+    return {
+        "task_id": task.id,
+        "message": "Tarefa de fatorial enviada para execução!"
     }
 
 
